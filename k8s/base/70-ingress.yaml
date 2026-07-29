@@ -1,0 +1,31 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+  namespace: shop
+  labels:
+    app: frontend-proxy
+spec:
+  ingressClassName: nginx
+  rules:
+    # Named host for the "realistic" path (needs an /etc/hosts entry).
+    - host: shop.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-proxy
+                port:
+                  number: 80
+    # Host-less rule so `curl http://$(minikube ip)/` also works.
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend-proxy
+                port:
+                  number: 80
