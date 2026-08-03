@@ -22,6 +22,47 @@ while read -r name ready sched; do
   fi
 done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.conditions[?(@.type=="Ready")].status}{" "}{.spec.unschedulable}{"\n"}{end}' 2>/dev/null)
 
+section "CNI plugin credentials"
+# Calico's install-cni is an initContainer: it writes /etc/cni/net.d/calico-
+# kubeconfig once and exits, so the bound calico-cni-plugin token (24h TTL) is
+# never rewritten if the refresh stalls -- e.g. when the Mac sleeps and the VM
+# clock jumps past the renewal window.  Once it lapses, every CNI ADD/DEL on
+# that node fails Unauthorized: new pods cannot get a sandbox and, worse,
+# existing ones can never be torn down, so deletes hang forever.  calico-node
+# keeps reporting 1/1 Running the whole time, which is why this needs its own
+# check rather than riding on pod status.
+cni_token_ttl() { # $1 = node name; prints seconds until expiry (may be negative)
+  docker exec "$1" cat /etc/cni/net.d/calico-kubeconfig 2>/dev/null \
+    | sed -n 's/.*token: //p' | head -1 \
+    | python3 -c '
+import base64, json, sys, time
+tok = sys.stdin.read().strip()
+if not tok:
+    sys.exit(1)
+payload = tok.split(".")[1]
+payload += "=" * (-len(payload) % 4)
+print(int(json.loads(base64.urlsafe_b64decode(payload))["exp"] - time.time()))
+' 2>/dev/null
+}
+
+if ! command -v docker >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+  printf '      (skipped: needs docker and python3 on the host)\n'
+else
+  while read -r node; do
+    [[ -z "$node" ]] && continue
+    ttl="$(cni_token_ttl "$node")"
+    if [[ ! "$ttl" =~ ^-?[0-9]+$ ]]; then
+      fail "node/$node: cannot read the Calico CNI token"
+    elif [[ "$ttl" -le 0 ]]; then
+      fail "node/$node: Calico CNI token EXPIRED $(( -ttl / 3600 ))h ago — pod teardown will hang (kubectl -n kube-system rollout restart daemonset/calico-node)"
+    elif [[ "$ttl" -lt 3600 ]]; then
+      fail "node/$node: Calico CNI token expires in $(( ttl / 60 ))m — refresh it before it lapses"
+    else
+      pass "node/$node: Calico CNI token valid for $(( ttl / 3600 ))h"
+    fi
+  done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null)
+fi
+
 section "Workload readiness"
 # A rollout that is stuck leaves the OLD pods ready, so readyReplicas alone
 # would report green while the new revision never lands.  updatedReplicas is
